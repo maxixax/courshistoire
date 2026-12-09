@@ -23,9 +23,11 @@ import base64
 import hashlib
 import json
 import logging
+import os
 import re
 import shutil
 import sys
+import time
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
 from html import unescape
@@ -425,10 +427,32 @@ def mark_date(history: dict[str, Any], day: date, statut: str) -> None:
     }
 
 
+def _replace_with_retry(source: Path, target: Path, attempts: int = 6, delay: float = 0.3) -> None:
+    """Remplace un fichier en réessayant : Windows peut verrouiller la cible
+    quelques secondes (antivirus, OneDrive, fichier ouvert ailleurs)."""
+    for attempt in range(attempts):
+        try:
+            source.replace(target)
+            return
+        except PermissionError:
+            if attempt == attempts - 1:
+                break
+            time.sleep(delay)
+    try:
+        shutil.copyfile(source, target)
+        source.unlink(missing_ok=True)
+    except PermissionError as exc:
+        raise ExtractionError(
+            f"Impossible de mettre à jour {target.name} : le fichier est utilisé par un autre "
+            "programme (Bloc-notes, Excel, synchronisation OneDrive ou antivirus). Ferme-le, "
+            "attends quelques secondes puis relance : la progression est conservée."
+        ) from exc
+
+
 def write_history(history: dict[str, Any]) -> None:
-    temporary = HISTORY_PATH.with_suffix(".json.tmp")
+    temporary = HISTORY_PATH.with_name(f"{HISTORY_PATH.name}.{os.getpid()}.tmp")
     temporary.write_text(json.dumps(history, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    temporary.replace(HISTORY_PATH)
+    _replace_with_retry(temporary, HISTORY_PATH)
 
 
 # ------------------------------- Document Word -------------------------------
@@ -694,9 +718,9 @@ def build_docx(records: list[dict[str, Any]], output_path: Path = DOCX_PATH) -> 
         run.font.color.rgb = RGBColor(120, 120, 120)
 
     output_path.parent.mkdir(parents=True, exist_ok=True)
-    temporary_path = output_path.with_name(output_path.stem + ".tmp" + output_path.suffix)
+    temporary_path = output_path.with_name(f"{output_path.name}.{os.getpid()}.tmp")
     doc.save(temporary_path)
-    temporary_path.replace(output_path)
+    _replace_with_retry(temporary_path, output_path)
 
 
 def build_txt(records: list[dict[str, Any]], output_path: Path = TXT_PATH) -> None:

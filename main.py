@@ -355,6 +355,32 @@ def extract_history_lessons(api_data: Any, requested_day: date) -> list[dict[str
     return extracted
 
 
+def dedupe_records(records: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], int]:
+    """Ne conserve que la version la plus récente de chaque séance.
+
+    Les historiques créés par les versions précédentes du programme pouvaient
+    garder plusieurs versions d'une même séance : le document Word doit
+    n'afficher que la plus récente.
+    """
+    best: dict[tuple[str, str], dict[str, Any]] = {}
+    for record in records:
+        if not isinstance(record, dict):
+            continue
+        key = record_key(record)
+        current = best.get(key)
+        if current is None or str(record.get("recupere_le", "")) >= str(current.get("recupere_le", "")):
+            best[key] = record
+    deduped = sorted(
+        best.values(),
+        key=lambda r: (
+            str(r.get("date", "")),
+            str(r.get("lesson_identity", "")),
+            str(r.get("recupere_le", "")),
+        ),
+    )
+    return deduped, max(0, len(records) - len(deduped))
+
+
 def load_history() -> dict[str, Any]:
     if not HISTORY_PATH.exists():
         return {"schema_version": 2, "updated_at": None, "records": [], "checked_dates": {}}
@@ -367,6 +393,14 @@ def load_history() -> dict[str, Any]:
     data.setdefault("schema_version", 2)
     if not isinstance(data.get("checked_dates"), dict):
         data["checked_dates"] = {}
+    records, removed = dedupe_records(data["records"])
+    if removed:
+        LOGGER.warning(
+            "%s ancienne(s) version(s) de séance(s) supprimée(s) de l'historique : "
+            "seule la version la plus récente de chaque cours est conservée.",
+            removed,
+        )
+        data["records"] = records
     return data
 
 
@@ -1183,6 +1217,17 @@ def run_self_tests() -> int:
     assert store["records"][0]["modifie_le"]
     tests_ok += 1
 
+    old_version = dict(lessons[0])
+    old_version["recupere_le"] = "2026-09-01T08:00:00+01:00"
+    duplicate_old = dict(old_version)
+    latest = dict(modified)
+    latest["recupere_le"] = "2026-09-05T18:30:00+01:00"
+    cleaned, removed = dedupe_records([old_version, latest, duplicate_old])
+    assert removed == 2
+    assert len(cleaned) == 1
+    assert cleaned[0]["contenu_texte"] == "Contenu révisé par le professeur."
+    tests_ok += 1
+
     history = {"records": [], "checked_dates": {}}
     config = {"start_date": "2026-09-01", "end_date": "2026-09-30", "weekdays": [0, 2, 4], "refresh_recent_days": 2}
     everything = select_dates_to_fetch(config, history)
@@ -1227,7 +1272,7 @@ def run_self_tests() -> int:
             DOCX_PATH, TXT_PATH, BACKUP_DIR = old_paths
     tests_ok += 1
 
-    print(f"Tests hors ligne réussis : {tests_ok}/6")
+    print(f"Tests hors ligne réussis : {tests_ok}/7")
     return 0
 
 

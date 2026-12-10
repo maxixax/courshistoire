@@ -39,6 +39,8 @@ from urllib.parse import urlencode
 from bs4 import BeautifulSoup, NavigableString, Tag
 from docx import Document
 from docx.enum.text import WD_ALIGN_PARAGRAPH
+from docx.oxml import OxmlElement
+from docx.oxml.ns import qn
 from docx.shared import Cm, Pt, RGBColor
 
 ROOT = Path(__file__).resolve().parent
@@ -610,6 +612,9 @@ def _render_block_node(document: Document, node: Any) -> None:
     def flush_inline() -> None:
         if not inline_buffer:
             return
+        if all(isinstance(n, NavigableString) and not str(n).strip() for n in inline_buffer):
+            inline_buffer.clear()
+            return
         paragraph = document.add_paragraph()
         for inline_node in inline_buffer:
             _add_inline(inline_node, paragraph)
@@ -665,6 +670,73 @@ def backup_document(keep: int = 10) -> Path | None:
     return destination
 
 
+def add_toc(document: Document) -> None:
+    """Insère un sommaire interactif (champ TOC Word) listant les dates.
+
+    Les entrées sont cliquables. Word remplit le sommaire à l'ouverture du
+    document (mise à jour automatique des champs activée plus bas).
+    """
+    heading = document.add_heading("Sommaire", level=1)
+    heading.paragraph_format.space_before = Pt(6)
+    paragraph = document.add_paragraph()
+    run = paragraph.add_run()
+    begin = OxmlElement("w:fldChar")
+    begin.set(qn("w:fldCharType"), "begin")
+    instruction = OxmlElement("w:instrText")
+    instruction.set(qn("xml:space"), "preserve")
+    instruction.text = r'TOC \o "1-1" \h \z \u'
+    separate = OxmlElement("w:fldChar")
+    separate.set(qn("w:fldCharType"), "separate")
+    placeholder = OxmlElement("w:t")
+    placeholder.text = "Sommaire en cours de génération…"
+    end = OxmlElement("w:fldChar")
+    end.set(qn("w:fldCharType"), "end")
+    run._r.append(begin)
+    run._r.append(instruction)
+    run._r.append(separate)
+    run._r.append(placeholder)
+    run._r.append(end)
+    hint = document.add_paragraph()
+    hint_run = hint.add_run("Astuce : si le sommaire reste vide, clic droit dessus → « Mettre à jour les champs ».")
+    hint_run.italic = True
+    hint_run.font.size = Pt(8.5)
+    hint_run.font.color.rgb = RGBColor(120, 120, 120)
+
+
+def enable_field_update_on_open(document: Document) -> None:
+    """Demande à Word de rafraîchir le sommaire à chaque ouverture."""
+    settings = document.settings.element
+    for existing in settings.findall(qn("w:updateFields")):
+        settings.remove(existing)
+    update = OxmlElement("w:updateFields")
+    update.set(qn("w:val"), "true")
+    settings.append(update)
+
+
+def remove_empty_paragraphs(document: Document) -> int:
+    """Supprime les lignes vides parasites laissées par le HTML d'origine."""
+    removed = 0
+    for paragraph in list(document.paragraphs):
+        if paragraph.text.strip():
+            continue
+        if paragraph._p.findall(".//" + qn("w:drawing")):
+            continue
+        if paragraph.style.name.startswith("List"):
+            continue
+        previous = paragraph._p.getprevious()
+        following = paragraph._p.getnext()
+        if (
+            previous is not None
+            and following is not None
+            and previous.tag == qn("w:tbl")
+            and following.tag == qn("w:tbl")
+        ):
+            continue
+        paragraph._p.getparent().remove(paragraph._p)
+        removed += 1
+    return removed
+
+
 def build_docx(records: list[dict[str, Any]], output_path: Path = DOCX_PATH) -> None:
     doc = Document()
     section = doc.sections[0]
@@ -694,6 +766,7 @@ def build_docx(records: list[dict[str, Any]], output_path: Path = DOCX_PATH) -> 
         note.alignment = WD_ALIGN_PARAGRAPH.CENTER
 
     doc.add_paragraph()
+    add_toc(doc)
     last_date = None
     version_counts: dict[tuple[str, str], int] = {}
     for record in records:
@@ -704,10 +777,8 @@ def build_docx(records: list[dict[str, Any]], output_path: Path = DOCX_PATH) -> 
         version_number = version_counts[group_key]
 
         if day != last_date:
-            if last_date is not None:
-                doc.add_page_break()
             heading = doc.add_heading(format_date_fr(day), level=1)
-            heading.paragraph_format.space_before = Pt(5)
+            heading.paragraph_format.space_before = Pt(18)
             last_date = day
 
         descriptor = [str(record.get("matiere", "Histoire"))]
@@ -734,7 +805,6 @@ def build_docx(records: list[dict[str, Any]], output_path: Path = DOCX_PATH) -> 
                 run.italic = True
                 run.font.size = Pt(8.5)
         add_html_to_document(doc, str(record.get("contenu_html", "")))
-        doc.add_paragraph()
 
     # En-tête et pied de page sobres.
     header = section.header.paragraphs[0]
@@ -752,6 +822,8 @@ def build_docx(records: list[dict[str, Any]], output_path: Path = DOCX_PATH) -> 
         run.font.color.rgb = RGBColor(120, 120, 120)
 
     output_path.parent.mkdir(parents=True, exist_ok=True)
+    remove_empty_paragraphs(doc)
+    enable_field_update_on_open(doc)
     temporary_path = output_path.with_name(f"{output_path.name}.{os.getpid()}.tmp")
     doc.save(temporary_path)
     _replace_with_retry(temporary_path, output_path)
